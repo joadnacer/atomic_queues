@@ -20,9 +20,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SO
 #pragma once
 
 #include <atomic>
+#include <bit>
+#include <cstdint>
 #include <new>
 #include <cassert>
 #include <array>
+#include <stdexcept>
 
 namespace jdz
 {
@@ -91,21 +94,66 @@ size_t plus_one_if_not_pow2(const size_t n) {
     return n == 0 ? 0 : (std::is_same_v<SizeConstraint, EnforcePowerOfTwo> ? n : n + 1);
 }
 
+// Exact unsigned 64-bit modulo by a runtime divisor d >= 2 without hardware division
+// (Hacker's Delight, 2nd ed., Ch. 10-9). Falls back to `%` when 128-bit arithmetic is unavailable.
+struct FastMod {
+#if defined(__SIZEOF_INT128__) && SIZE_MAX == UINT64_MAX
+    uint64_t mul_{0};
+    unsigned shift_{0};
+
+    explicit FastMod(const size_t d) noexcept {
+        if (d >= 2) {
+            const unsigned p = static_cast<unsigned>(std::bit_width(d - 1));
+            const unsigned __int128 one = 1;
+            const unsigned __int128 num = (one << 64) * ((one << p) - static_cast<unsigned __int128>(d));
+            mul_ = static_cast<uint64_t>(num / d) + 1;
+            shift_ = p - 1;
+        }
+    }
+
+    [[nodiscard]] inline size_t mod(const size_t n, const size_t d) const noexcept {
+        const uint64_t q1 = static_cast<uint64_t>((static_cast<unsigned __int128>(mul_) * n) >> 64);
+        const uint64_t q = (((n - q1) >> 1) + q1) >> shift_;
+        return n - q * d;
+    }
+#else
+    explicit FastMod(const size_t) noexcept {}
+
+    [[nodiscard]] inline size_t mod(const size_t n, const size_t d) const noexcept {
+        return n % d;
+    }
+#endif
+};
+
+struct EmptyFastMod {};
+
 template <typename T, IsValidSizeConstraint SizeConstraint, bool ApplyModulo, size_t N = 0>
 class HeapBuffer
 {
 private:
+    static constexpr bool UseFastMod = ApplyModulo && !IsEnforcePowerOfTwo<SizeConstraint> && (N == 0);
+
     T *buffer_;
 
     const size_t buffer_size_;
     const size_t buffer_mask_;
+    [[no_unique_address]] std::conditional_t<UseFastMod, FastMod, EmptyFastMod> fast_mod_;
 
     std::allocator<T> allocator_;
+
+    static auto make_fast_mod(const size_t buffer_size) noexcept {
+        if constexpr (UseFastMod) {
+            return FastMod(buffer_size);
+        } else {
+            return EmptyFastMod{};
+        }
+    }
 
 public:
     explicit HeapBuffer(const size_t buffer_size, const std::allocator<T> &allocator)
         : buffer_size_(buffer_size),
           buffer_mask_(buffer_size_ - 1),
+          fast_mod_(make_fast_mod(buffer_size)),
           allocator_(allocator) {
             buffer_ = allocator_.allocate(buffer_size_ + 1);
         }
@@ -119,13 +167,17 @@ public:
             return buffer_[index];
         }
         else if constexpr (IsEnforcePowerOfTwo<SizeConstraint>) {
-            return buffer_[index & buffer_mask_]; 
+            if constexpr (N != 0) {
+                return buffer_[index & (N - 1)];
+            } else {
+                return buffer_[index & buffer_mask_];
+            }
         }
         else if constexpr (N != 0) {
             return buffer_[index % N];
         }
         else {
-            return buffer_[index % buffer_size_];
+            return buffer_[fast_mod_.mod(index, buffer_size_)];
         }
     }
 
@@ -133,14 +185,18 @@ public:
         if constexpr (!ApplyModulo) {
             return buffer_[index];
         }
-        if constexpr (IsEnforcePowerOfTwo<SizeConstraint>) {
-            return buffer_[index & buffer_mask_];
+        else if constexpr (IsEnforcePowerOfTwo<SizeConstraint>) {
+            if constexpr (N != 0) {
+                return buffer_[index & (N - 1)];
+            } else {
+                return buffer_[index & buffer_mask_];
+            }
         }
         else if constexpr (N != 0) {
             return buffer_[index % N];
         }
         else {
-            return buffer_[index % buffer_size_];
+            return buffer_[fast_mod_.mod(index, buffer_size_)];
         }
     }
 };
@@ -330,8 +386,7 @@ private:
 
 protected:
     alignas(cache_line) buffer_t buffer_;
-
-    alignas(cache_line) const size_t buffer_size_;
+    const size_t buffer_size_;
 
 public:
     explicit BaseQueue(const size_t buffer_size = N, const allocator_t &allocator = allocator_t()) 
@@ -478,21 +533,26 @@ public:
     template <typename... Args>
     [[nodiscard]] bool try_emplace(Args &&... args) noexcept
     requires std::is_nothrow_constructible_v<T, Args &&...> {
+        size_t pos = enqueue_pos_.load(std::memory_order::relaxed);
         while (true) {
-            size_t pos = enqueue_pos_.load(std::memory_order::relaxed);
             auto &cell = this->buffer_[pos];
 
             const size_t seq = cell.seq.load(std::memory_order::acquire);
-            const int64_t diff = seq - pos;
+            const int64_t diff = static_cast<int64_t>(seq - pos);
 
-            if (diff == 0 && details::cas_add_one_relaxed(enqueue_pos_, pos)) {
-                cell.construct(std::forward<Args>(args)...);
-                cell.seq.store(pos+1, std::memory_order::release);
+            if (diff == 0) {
+                if (details::cas_add_one_relaxed(enqueue_pos_, pos)) {
+                    cell.construct(std::forward<Args>(args)...);
+                    cell.seq.store(pos+1, std::memory_order::release);
 
-                return true;
+                    return true;
+                }
             }
             else if (diff < 0) {
                 return false;
+            }
+            else {
+                pos = enqueue_pos_.load(std::memory_order::relaxed);
             }
         }
     }
@@ -510,23 +570,28 @@ public:
     }
 
     [[nodiscard]] bool try_pop(T &v) noexcept {
+        size_t pos = dequeue_pos_.load(std::memory_order::relaxed);
         while (true) { 
-            size_t pos = dequeue_pos_.load(std::memory_order::relaxed);
             auto &cell = this->buffer_[pos];
 
             const size_t seq = cell.seq.load(std::memory_order::acquire);
-            const int64_t diff = seq - (pos + 1);
+            const int64_t diff = static_cast<int64_t>(seq - (pos + 1));
 
-            if (diff == 0 && details::cas_add_one_relaxed(dequeue_pos_, pos)) {
-                v = cell.read();
-                cell.destroy();
+            if (diff == 0) {
+                if (details::cas_add_one_relaxed(dequeue_pos_, pos)) {
+                    v = cell.read();
+                    cell.destroy();
 
-                cell.seq.store(pos + this->buffer_size_, std::memory_order::release);
+                    cell.seq.store(pos + this->buffer_size_, std::memory_order::release);
 
-                return true;
+                    return true;
+                }
             }
             else if (diff < 0) {
                 return false;
+            }
+            else {
+                pos = dequeue_pos_.load(std::memory_order::relaxed);
             }
         }
     }
@@ -585,9 +650,11 @@ private:
 public:
     explicit SpscQueue(const size_t buffer_size = N, const allocator_t &allocator = allocator_t()) 
     #ifdef __clang__
-                        : base_queue_t(buffer_size, allocator) {}
+                        : base_queue_t(buffer_size, allocator),
+                          cached_enqueue_limit_(buffer_size_if_pow2()) {}
     #else
-                        : base_queue_t(details::plus_one_if_not_pow2<SizeConstraint>(buffer_size), allocator) {}
+                        : base_queue_t(details::plus_one_if_not_pow2<SizeConstraint>(buffer_size), allocator),
+                          cached_enqueue_limit_(buffer_size_if_pow2()) {}
     #endif
 
     template <typename... Args>
@@ -595,12 +662,14 @@ public:
     requires std::is_nothrow_constructible_v<T, Args &&...> {
         const size_t pos = enqueue_pos_.load(std::memory_order::relaxed);
         const size_t pos_tmp = get_pos_tmp(pos);
-        auto &cell = this->buffer_[pos];
 
-        while (pos_tmp == cached_enqueue_limit_) {
-            cached_enqueue_limit_ = dequeue_pos_.load(std::memory_order::acquire) + buffer_size_if_pow2();
+        if (pos_tmp == cached_enqueue_limit_) [[unlikely]] {
+            do {
+                cached_enqueue_limit_ = dequeue_pos_.load(std::memory_order::acquire) + buffer_size_if_pow2();
+            } while (pos_tmp == cached_enqueue_limit_);
         }
 
+        auto &cell = this->buffer_[pos];
         cell.construct(std::forward<Args>(args)...);
         enqueue_pos_.store(get_store_pos(pos_tmp), std::memory_order::release);
     }
@@ -610,14 +679,14 @@ public:
     requires std::is_nothrow_constructible_v<T, Args &&...> {
         const size_t pos = enqueue_pos_.load(std::memory_order::relaxed);
         const size_t pos_tmp = get_pos_tmp(pos);
-        auto &cell = this->buffer_[pos];
 
-        if (pos_tmp == cached_enqueue_limit_) {
+        if (pos_tmp == cached_enqueue_limit_) [[unlikely]] {
             cached_enqueue_limit_ = dequeue_pos_.load(std::memory_order::acquire) + buffer_size_if_pow2();
 
             if (pos_tmp == cached_enqueue_limit_) return false;
         }
 
+        auto &cell = this->buffer_[pos];
         cell.construct(std::forward<Args>(args)...);
         enqueue_pos_.store(get_store_pos(pos_tmp), std::memory_order::release);
 
@@ -627,12 +696,14 @@ public:
     void pop(T &v) noexcept {
         const size_t pos = dequeue_pos_.load(std::memory_order::relaxed);
         const size_t pos_tmp = get_pos_tmp(pos);
-        auto &cell = this->buffer_[pos];
 
-        while (pos == cached_dequeue_limit_) {
-            cached_dequeue_limit_ = enqueue_pos_.load(std::memory_order::acquire);
+        if (pos == cached_dequeue_limit_) [[unlikely]] {
+            do {
+                cached_dequeue_limit_ = enqueue_pos_.load(std::memory_order::acquire);
+            } while (pos == cached_dequeue_limit_);
         }
 
+        auto &cell = this->buffer_[pos];
         v = cell.read();
         cell.destroy();
 
@@ -642,14 +713,14 @@ public:
     [[nodiscard]] bool try_pop(T &v) noexcept {
         const size_t pos = dequeue_pos_.load(std::memory_order::relaxed);
         const size_t pos_tmp = get_pos_tmp(pos);
-        auto &cell = this->buffer_[pos];
 
-        if (pos == cached_dequeue_limit_) {
+        if (pos == cached_dequeue_limit_) [[unlikely]] {
             cached_dequeue_limit_ = enqueue_pos_.load(std::memory_order::acquire);
 
             if (pos == cached_dequeue_limit_) return false;
         }
 
+        auto &cell = this->buffer_[pos];
         v = cell.read();
         cell.destroy();
 
